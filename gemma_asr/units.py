@@ -1,8 +1,4 @@
-"""CTC output units = the subset of Gemma tokenizer tokens that occur in the Vietnamese training text.
-
-Vietnamese is tokenized by Gemma at roughly one token per syllable, so this is essentially a syllable vocabulary
-that lives in the embedding model's own text space (the head can be initialized from Gemma's token embeddings),
-with sub-word fallback for rare syllables and foreign words.
+"""CTC output units = the subset of Gemma tokenizer tokens that occur in the training text.
 
 Unit ids: 0 = CTC blank, 1 = <unk> (rare Gemma tokens), 2.. = kept Gemma tokens.
 """
@@ -47,7 +43,9 @@ class Units:
         return cls(d["model_id"], d["gemma_ids"])
 
     @classmethod
-    def build(cls, model_id: str, texts, min_count: int = 2, batch_size: int = 10_000) -> tuple["Units", dict]:
+    def build(
+        cls, model_id: str, texts, min_count: int = 2, max_vocab: int = 0, batch_size: int = 10_000
+    ) -> tuple["Units", dict]:
         tokenizer = AutoTokenizer.from_pretrained(model_id)
         counts: Counter = Counter()
         batch = []
@@ -61,6 +59,8 @@ class Units:
             for ids in tokenizer(batch, add_special_tokens=False).input_ids:
                 counts.update(ids)
         kept = [g for g, c in counts.most_common() if c >= min_count]
+        if max_vocab > 0 and len(kept) > max_vocab - 2:
+            kept = kept[: max_vocab - 2]
         total = sum(counts.values())
         covered = sum(counts[g] for g in kept)
         stats = {

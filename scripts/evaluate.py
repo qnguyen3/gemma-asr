@@ -1,8 +1,8 @@
 #!/usr/bin/env python
-"""Evaluate a checkpoint on prepared eval shards (WER, CER, tone-insensitive WER, speed).
+"""Evaluate a checkpoint on prepared eval shards (per-set and per-language WER / CER / speed).
 
-    python scripts/evaluate.py --ckpt runs/vi/best.pt --data_dir data/prepared --split test
-    torchrun --nproc_per_node 8 scripts/evaluate.py --ckpt runs/vi/best.pt --split test
+    python scripts/evaluate.py --ckpt runs/nordic_en/best.pt --data_dir data/prepared --split test
+    torchrun --nproc_per_node 4 scripts/evaluate.py --ckpt runs/nordic_en/best.pt --split test
 """
 
 import argparse
@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import time
+from collections import defaultdict
 
 import torch
 import torch.distributed as dist
@@ -21,6 +22,11 @@ from gemma_asr.scoring import ErrorCounts, score_batch  # noqa: E402
 from gemma_asr.units import Units  # noqa: E402
 
 
+def source_lang(name: str) -> str:
+    prefix = name.split("_", 1)[0]
+    return prefix if prefix in {"sv", "en", "da", "no", "fi"} else "other"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", required=True)
@@ -28,7 +34,7 @@ def main():
     ap.add_argument("--split", default="test")
     ap.add_argument("--sources", nargs="*", default=None)
     ap.add_argument("--max_utts", type=int, default=0, help="0 = all")
-    ap.add_argument("--max_batch_seconds", type=float, default=1200.0)
+    ap.add_argument("--max_batch_seconds", type=float, default=2400.0)
     ap.add_argument("--dump", default=None, help="write ref/hyp pairs to this jsonl (rank 0 part only)")
     args = ap.parse_args()
 
@@ -46,6 +52,7 @@ def main():
     dump = open(args.dump, "w") if args.dump and rank == 0 else None
 
     rows = []
+    by_lang = defaultdict(list)
     for name, files in list_shards(args.data_dir, args.split, args.sources).items():
         es = EvalSet(files, args.max_utts or None)
         counts, audio_s, compute_s = ErrorCounts(), 0.0, 0.0
@@ -64,14 +71,21 @@ def main():
                     dump.write(json.dumps({"set": name, "ref": r, "hyp": h}, ensure_ascii=False) + "\n")
         counts = counts.all_reduce(device)
         s = counts.summary()
-        rows.append((name, es.hours, s, audio_s / max(compute_s, 1e-9)))
+        lang = source_lang(name)
+        rows.append((name, lang, es.hours, s, audio_s / max(compute_s, 1e-9)))
+        if s["utts"] > 0:
+            by_lang[lang].append(s["wer"])
 
     if rank == 0:
-        print(f"\n{'set':14s} {'hours':>6s} {'utts':>7s} {'WER':>7s} {'CER':>7s} {'WER-notone':>10s} {'speed (x RT, rank0)':>20s}")
-        for name, hours, s, speed in rows:
-            print(f"{name:14s} {hours:6.1f} {s['utts']:7d} {s['wer']:7.2%} {s['cer']:7.2%} {s['wer_notone']:10.2%} {speed:20.0f}")
-        if rows:
-            print(f"{'AVERAGE':14s} {'':6s} {'':7s} {sum(r[2]['wer'] for r in rows) / len(rows):7.2%}")
+        print(f"\n{'set':18s} {'lang':>5s} {'hours':>6s} {'utts':>7s} {'WER':>7s} {'CER':>7s} {'speed (x RT, rank0)':>20s}")
+        for name, lang, hours, s, speed in rows:
+            print(f"{name:18s} {lang:>5s} {hours:6.1f} {s['utts']:7d} {s['wer']:7.2%} {s['cer']:7.2%} {speed:20.0f}")
+        if by_lang:
+            print("-" * 76)
+            for lang, ws in sorted(by_lang.items()):
+                print(f"{'AVG ' + lang:18s} {lang:>5s} {'':6s} {'':7s} {sum(ws) / len(ws):7.2%}")
+            macro = sum(sum(ws) / len(ws) for ws in by_lang.values()) / len(by_lang)
+            print(f"{'MACRO AVG':18s} {'all':>5s} {'':6s} {'':7s} {macro:7.2%}")
     if world > 1:
         dist.destroy_process_group()
 

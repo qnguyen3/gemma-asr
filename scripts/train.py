@@ -1,8 +1,8 @@
 #!/usr/bin/env python
-"""Train the CTC reader on top of the frozen EmbeddingGemma 2 audio encoder.
+"""Train the multilingual Nordic + English CTC reader on top of EmbeddingGemma 2.
 
-Single GPU:   python scripts/train.py --data_dir data/prepared --out_dir runs/vi
-8 GPUs:       torchrun --nproc_per_node 8 scripts/train.py --data_dir data/prepared --out_dir runs/vi
+Single GPU:   python scripts/train.py --data_dir data/prepared --out_dir runs/nordic_en
+4xH200:       torchrun --nproc_per_node 4 scripts/train.py --data_dir data/prepared --out_dir runs/nordic_en
 
 `--max_batch_seconds` is padded audio per GPU per step; the global batch is that x world size.
 """
@@ -13,6 +13,7 @@ import math
 import os
 import sys
 import time
+from collections import defaultdict
 from dataclasses import asdict
 
 import torch
@@ -28,41 +29,46 @@ from gemma_asr.scoring import ErrorCounts, score_batch  # noqa: E402
 from gemma_asr.units import Units  # noqa: E402
 
 
+def source_lang(name: str) -> str:
+    prefix = name.split("_", 1)[0]
+    return prefix if prefix in {"sv", "en", "da", "no", "fi"} else "other"
+
+
 def parse_args():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data_dir", default="data/prepared")
     ap.add_argument("--units", default=None, help="default: <data_dir>/units.json")
-    ap.add_argument("--out_dir", default="runs/vi")
+    ap.add_argument("--out_dir", default="runs/nordic_en")
     ap.add_argument("--train_sources", nargs="*", default=None, help="default: all sources in <data_dir>/train")
-    ap.add_argument("--source_weights", default="{}", help='JSON, e.g. \'{"fleurs": 3, "vivoice": 0.5}\'')
+    ap.add_argument("--source_weights", default="{}", help='JSON, e.g. \'{"sv_nst": 3, "da_coral": 2}\'')
     ap.add_argument("--eval_split", default="valid")
     ap.add_argument("--max_eval_utts", type=int, default=1500, help="per eval source")
-    # model
+    # model (scaled defaults for 5-language Nordic + English ASR on H200)
     ap.add_argument("--encoder_id", default="google/embeddinggemma-2")
-    ap.add_argument("--d_model", type=int, default=512)
-    ap.add_argument("--n_layers", type=int, default=6)
-    ap.add_argument("--n_heads", type=int, default=8)
+    ap.add_argument("--d_model", type=int, default=768)
+    ap.add_argument("--n_layers", type=int, default=8)
+    ap.add_argument("--n_heads", type=int, default=12)
     ap.add_argument("--dropout", type=float, default=0.1)
     ap.add_argument("--no_layer_mix", action="store_true", help="use only the last encoder layer")
-    ap.add_argument("--unfreeze_top_k", type=int, default=0, help="fine-tune the top K encoder layers")
+    ap.add_argument("--unfreeze_top_k", type=int, default=2, help="fine-tune the top K encoder layers")
     ap.add_argument("--head_init", choices=["text", "random"], default="text")
     ap.add_argument("--freeze_head", action="store_true")
     ap.add_argument("--no_specaug", action="store_true")
     # optimization
-    ap.add_argument("--max_steps", type=int, default=20000)
-    ap.add_argument("--max_batch_seconds", type=float, default=1200.0)
-    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--max_steps", type=int, default=40000)
+    ap.add_argument("--max_batch_seconds", type=float, default=2400.0)
+    ap.add_argument("--lr", type=float, default=8e-4)
     ap.add_argument("--encoder_lr", type=float, default=5e-5, help="lr for unfrozen encoder layers")
-    ap.add_argument("--warmup_steps", type=int, default=1000)
+    ap.add_argument("--warmup_steps", type=int, default=2000)
     ap.add_argument("--min_lr_ratio", type=float, default=0.05)
     ap.add_argument("--weight_decay", type=float, default=0.01)
     ap.add_argument("--grad_clip", type=float, default=1.0)
-    ap.add_argument("--num_workers", type=int, default=10)
+    ap.add_argument("--num_workers", type=int, default=12)
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--log_every", type=int, default=50)
     ap.add_argument("--eval_every", type=int, default=2000)
     ap.add_argument("--save_every", type=int, default=2000)
-    ap.add_argument("--resume", default=None, help="path to a checkpoint (e.g. runs/vi/last.pt)")
+    ap.add_argument("--resume", default=None, help="path to a checkpoint (e.g. runs/nordic_en/last.pt)")
     ap.add_argument("--wandb", default=None, help="wandb project name (optional)")
     return ap.parse_args()
 
@@ -88,6 +94,7 @@ def lr_lambda(step, warmup, max_steps, min_ratio):
 def evaluate(model, units, eval_sets, rank, world, device, max_batch_seconds):
     model.eval()
     results = {}
+    by_lang = defaultdict(list)
     for name, es in eval_sets.items():
         counts, example = ErrorCounts(), None
         for batch in es.batches(rank, world, max_batch_seconds):
@@ -99,14 +106,26 @@ def evaluate(model, units, eval_sets, rank, world, device, max_batch_seconds):
             example = (batch["texts"][-1], hyps[-1])
         counts = counts.all_reduce(device)
         results[name] = counts.summary()
+        if counts.ref_words:
+            by_lang[source_lang(name)].append(results[name]["wer"])
         if rank == 0 and counts.ref_words:
-            print(f"  [eval] {name:12s} WER {results[name]['wer']:6.2%}  CER {results[name]['cer']:6.2%}  "
-                  f"WER(no tone) {results[name]['wer_notone']:6.2%}  ({es.hours:.1f}h)", flush=True)
+            print(
+                f"  [eval] {name:18s} WER {results[name]['wer']:6.2%}  CER {results[name]['cer']:6.2%}  "
+                f"({es.hours:.1f}h)",
+                flush=True,
+            )
             if example:
                 print(f"         ref: {example[0]}\n         hyp: {example[1]}", flush=True)
     model.train()
     if results:
-        results["avg_wer"] = sum(r["wer"] for r in results.values()) / len(results)
+        lang_avgs = {lang: sum(ws) / len(ws) for lang, ws in sorted(by_lang.items())}
+        for lang, wer in lang_avgs.items():
+            results[f"lang_{lang}_wer"] = wer
+        # Macro-average across languages so English/Swedish eval sets don't skew checkpoint selection
+        results["avg_wer"] = sum(lang_avgs.values()) / max(len(lang_avgs), 1)
+        if rank == 0 and lang_avgs:
+            summary = "  ".join(f"{k}:{v:.2%}" for k, v in lang_avgs.items())
+            print(f"  [eval] macro avg WER {results['avg_wer']:6.2%}  ({summary})", flush=True)
     return results
 
 
@@ -123,7 +142,7 @@ def main():
     units = Units.load(units_path)
     log(f"units: {len(units)}  world size: {world}")
 
-    # ---- model (rank 0 downloads first)
+    # ---- model (rank 0 downloads / loads first)
     if rank != 0 and dist.is_initialized():
         dist.barrier()
     encoder, unit_emb = load_gemma_parts(args.encoder_id, units.gemma_ids)
@@ -259,11 +278,18 @@ def main():
                 metrics_f.write(json.dumps({"step": step, "eval": res}) + "\n")
                 metrics_f.flush()
                 if wb:
-                    wb.log({f"eval/{k}/wer": v["wer"] for k, v in res.items() if isinstance(v, dict)}, step=step)
+                    wb_metrics = {}
+                    for k, v in res.items():
+                        if isinstance(v, dict):
+                            wb_metrics[f"eval/{k}/wer"] = v["wer"]
+                            wb_metrics[f"eval/{k}/cer"] = v["cer"]
+                        else:
+                            wb_metrics[f"eval/{k}"] = v
+                    wb.log(wb_metrics, step=step)
                 if res["avg_wer"] < best:
                     best = res["avg_wer"]
                     save("best.pt", {"eval": res})
-                    log(f"  new best avg WER {best:.2%} -> best.pt")
+                    log(f"  new best macro avg WER {best:.2%} -> best.pt")
         if step % args.save_every == 0 or step == args.max_steps:
             save("last.pt")
 

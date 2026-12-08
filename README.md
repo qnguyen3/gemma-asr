@@ -1,177 +1,139 @@
-# gemma-asr: Vietnamese speech-to-text from EmbeddingGemma 2
+# gemma-asr: Multilingual Nordic + English ASR from EmbeddingGemma 2
 
-Turns [`google/embeddinggemma-2`](https://huggingface.co/google/embeddinggemma-2), a multimodal *embedding*
-model, into a fast non-autoregressive Vietnamese ASR model. The pretrained audio encoder stays frozen; only a
-small CTC "reader" (~22M params) is trained on top of it.
+Turns [`google/embeddinggemma-2`](https://huggingface.co/google/embeddinggemma-2) into a fast non-autoregressive
+multilingual CTC ASR model covering **Swedish (`sv`)**, **English (`en`)**, **Danish (`da`)**,
+**Norwegian (`no`/`nb`/`nn`)**, and **Finnish (`fi`)** (primary focus: **Swedish + English**).
 
 ```
 16 kHz wav ─► log-mel (GPU, identical to Gemma4AudioFeatureExtractor)
-          ─► EmbeddingGemma 2 audio encoder (USM-style conformer, 300M, 12 layers, 25 frames/s)  [frozen]
+          ─► EmbeddingGemma 2 audio encoder (USM conformer, 300M, 12 layers, 25 frames/s)
+             [bottom 10 layers frozen, top 2 layers unfrozen (~50M trainable)]
           ─► learned softmax mix of its 13 layer outputs
-          ─► reader: Linear + depthwise conv + 6 × transformer (d=512)
-          ─► head over ~10-20k units = Gemma tokenizer tokens seen in Vietnamese text
-             (rows initialised from Gemma's own token embeddings, i.e. "the model's text space")
-          ─► CTC, greedy decoding
+          ─► scaled CTC reader: Linear + depthwise conv + 8 × transformer (d=768, 12 heads, ~59M)
+          ─► head over ≤32k units = Gemma tokenizer tokens seen in 5-language training text
+             (rows initialised from Gemma's own token embeddings)
+          ─► CTC, greedy decoding (~120–125M trainable params total)
 ```
-
-Why Gemma tokens as output units: Gemma tokenizes Vietnamese at roughly one token per syllable
-(`▁xin ▁chào ▁các ▁bạn`), so this is effectively a syllable vocabulary with sub-word fallback for rare
-syllables and foreign words. Unit ids: 0 = blank, 1 = `<unk>`, 2.. = Gemma tokens.
 
 ## Layout
 
 ```
 gemma_asr/
-  text.py      Vietnamese normalization (NFC, lowercase, punctuation, tone-mark placement hoà→hòa, digit filter)
-  features.py  batched GPU log-mel matching the HF feature extractor (verified to ~1e-5)
-  units.py     CTC unit inventory (subset of Gemma tokens)
-  model.py     GemmaCTC: frozen encoder + reader + head, checkpoint save/load, greedy CTC decoding
+  text.py      Nordic + English normalization (NFC, lowercase, åäöæø + Latin, apostrophes, tag/digit filter)
+  features.py  batched GPU log-mel matching the HF feature extractor
+  units.py     CTC unit inventory (subset of Gemma tokens, supports --max_vocab)
+  model.py     GemmaCTC: encoder (with --unfreeze_top_k) + reader + head, greedy CTC decoding
   data.py      sharded streaming train loader with duration-bucketed dynamic batches; eval sets
-  scoring.py   WER / CER / tone-insensitive WER, summed across GPUs
+  scoring.py   WER / CER summed across GPUs
 scripts/
-  prepare_data.py  download HF datasets → uniform FLAC parquet shards (parallel, resumable)
-  build_vocab.py   build units.json from training transcripts
-  train.py         training (single GPU or torchrun DDP)
-  evaluate.py      WER table on prepared test/valid sets
-  transcribe.py    transcribe audio files of any length
+  setup_ccx63.sh      1-command Ubuntu bootstrap for Hetzner CCX63 data prep
+  prepare_data.py     Tier 2 (~35k h) disk-bounded HF + external archive pipeline with HF/rsync streaming
+  build_vocab.py      build units.json from prepared Parquet shards OR lightweight transcript logs
+  train.py            DDP training with per-language macro-WER tracking
+  evaluate.py         per-dataset & per-language WER / CER table
+  transcribe.py       transcribe audio files of any length
+  berzelius_train.sh  4×H200 Slurm batch script for Berzelius Hopper (offline compute node ready)
 ```
 
-## 0. Setup
+---
+
+## 1. Tier 2 Data Preparation on Hetzner CCX63 (48 vCPU, 192 GB RAM, 960 GB NVMe, 10 Gbps)
+
+### Setup
+```bash
+git clone <this-repo> && cd gemma-asr
+bash scripts/setup_ccx63.sh
+source .venv/bin/activate
+hf auth login
+```
+
+Accept 1-click auto-approved terms on Hugging Face before starting:
+- [speechcolab/gigaspeech](https://huggingface.co/datasets/speechcolab/gigaspeech) (research-only)
+- [kensho/spgispeech](https://huggingface.co/datasets/kensho/spgispeech) (research-only)
+- [CoRal-project/coral-v3](https://huggingface.co/datasets/CoRal-project/coral-v3) (OpenRAIL-D)
+
+*(Optional Kielipankki corpora for Finnish: download `fi-parliament-asr` and `Lahjoita puhetta` from [kielipankki.fi](https://www.kielipankki.fi/) and unpack into `data/external/fi_parl_kielipankki` and `data/external/fi_lahjoita`.)*
+
+### Default Tier 2 Sources (~35,000 h target, ~2.3 TB prepared FLAC)
+
+| Language | Sources included by default | Tier 2 target |
+| :--- | :--- | :--- |
+| **Swedish (`sv`)** | `sv_rixvox2` (540 shards ≈ 13k h), `sv_nst` (378 h), `sv_yodas_granary`, `sv_cv17`, `sv_fleurs`, `sv_klang` (eval) | **~14,000 h** |
+| **English (`en`)** | `en_loquacious` (1,500 shards ≈ 6k h), `en_gigaspeech` L (2.5k h), `en_spgispeech` (56 shards ≈ 2k h), `en_librispeech` (960 h), `en_voxpopuli` (543 h), `en_ami` (100 h), `en_cv17` (40 shards ≈ 400 h), `en_earnings22` (eval), `en_fleurs` | **~12,000 h** |
+| **Danish (`da`)** | `da_unified` (FT Speech + NST + CV + VoxPopuli + CoRal), `da_coral3`, `da_yodas_granary`, `da_cv17`, `da_fleurs`, `da_alvenir_eval` (eval) | **~3,000 h** |
+| **Norwegian (`no`)** | `no_ssc` (Stortinget SSC v1.0, 66 GB direct download, capped at 2.4k h), `no_nst` (540 h), `no_npsc` (140 h), `no_samtale` (24 h), `no_fleurs` | **~3,000 h** |
+| **Finnish (`fi`)** | `fi_parl_kielipankki` (2.2k h, local Kielipankki), `fi_lahjoita` (1.6k h, local Kielipankki ACA), `fi_yodas_granary`, `fi_eduskunta_hf`, `fi_voxpopuli` (27 h), `fi_cv17`, `fi_fleurs`, `fi_parl_eval` (Zenodo eval) | **~3,000 h** |
+
+Pass `--no_caps` to remove Tier 2 shard/hour caps (full Tier 3 ~65k h scale).
+
+### Smoke Test First (5 languages, ~60 h, no gated repos)
+```bash
+python scripts/prepare_data.py \
+    --sources sv_fleurs en_fleurs da_fleurs no_fleurs fi_fleurs \
+    --out_dir data/smoke --raw_dir data/raw --workers 48 --delete_raw
+```
+
+### Full Tier 2 Prep (Disk-Bounded for 960 GB NVMe)
+`prepare_data.py` downloads at most `--batch_files 48` shards at a time, converts across 48 vCPUs (`--delete_raw`),
+streams each batch to your **private** Hugging Face repo (and/or directly via `rsync` to Berzelius `/proj`), and deletes
+uploaded local audio shards (`--delete_prepared`) so peak NVMe usage stays under ~300 GB:
 
 ```bash
-git clone/copy this directory to the machine, then:
-python -m venv .venv && source .venv/bin/activate      # or: uv venv -p 3.11 .venv
-pip install torch                                       # pick the wheel matching your CUDA driver
-pip install -r requirements.txt
-hf auth login                                           # needed for the gated datasets
+# Option A: Stream to a PRIVATE Hugging Face dataset repo (uses hf_xet)
+python scripts/prepare_data.py \
+    --out_dir data/prepared --raw_dir data/raw --workers 48 --download_workers 24 \
+    --batch_files 48 --delete_raw \
+    --upload_repo <your-org>/<your-private-repo> --allow_restricted_upload --delete_prepared
+
+# Option B: Rsync straight to Berzelius /proj (avoids HF private storage quotas, 0 GPU hours used)
+python scripts/prepare_data.py \
+    --out_dir data/prepared --raw_dir data/raw --workers 48 --download_workers 24 \
+    --batch_files 48 --delete_raw \
+    --rsync_dest <user>@berzelius.nsc.liu.se:/proj/<project>/gemma-asr/data/prepared --delete_prepared
 ```
 
-`transformers>=5.19` is required (EmbeddingGemma 2 support). Check that torch sees the GPUs:
-`python -c "import torch; print(torch.cuda.device_count())"`. If torch says the driver is too old, install a
-wheel built for an older CUDA, e.g. `pip install torch --index-url https://download.pytorch.org/whl/cu126`.
+*(Never pass `--allow_restricted_upload` on a public HF repo — it is only for private repos or direct Berzelius rsync.)*
 
-**Gated datasets.** Click "agree / request access" on the HF page while logged in with the same account:
-- [linhtran92/viet_bud500](https://huggingface.co/datasets/linhtran92/viet_bud500) (auto-approved)
-- [capleaf/viVoice](https://huggingface.co/datasets/capleaf/viVoice) (manual approval, can take days)
-- optional: [thivux/phoaudiobook](https://huggingface.co/datasets/thivux/phoaudiobook) (manual, off by default)
-
-If a download fails because access is missing, `prepare_data.py` prints a warning and continues with the rest.
-
-## 1. Download + prepare data
+### Build Vocabulary (`units.json`)
+Because `prepare_data.py` keeps lightweight gzipped train transcripts under `data/prepared/transcripts/train/*.txt.gz`,
+you can build `units.json` right on CCX63 even after `--delete_prepared` removed the audio Parquet files, then upload it:
 
 ```bash
-python scripts/prepare_data.py --out_dir data/prepared --raw_dir data/raw --workers $(nproc)
+python scripts/build_vocab.py --data_dir data/prepared --max_vocab 32000 --min_count 5
+hf upload <your-org>/<your-private-repo> data/prepared/units.json units.json --repo-type dataset
 ```
 
-Default sources (~2,300 h of training audio before filtering, ~370 GB to download):
+---
 
-| source | hours (approx.) | splits used |
-|---|---|---|
-| viVoice (YouTube) | ~1000 | train |
-| Bud500 | ~500 | train / valid / test |
-| InfoRe 2 audiobooks | ~415 | train |
-| VLSP2020 (VinAI) | ~100 | train |
-| LSVSC | ~100 | train / valid / test |
-| ViMD (63 dialects) | ~100 | train / valid / test |
-| FPT FOSD | ~30 | train |
-| InfoRe 1 | ~25 | train |
-| FLEURS vi_vn | ~10 | train / valid / test |
-| Common Voice 17 vi | ~5 | train / valid / test |
-| GigaSpeech 2 vi (dev/test only) | ~20 | valid / test |
-| PhoAudiobook (opt-in: `--sources ... phoaudiobook`) | ~940 | train / valid / test |
+## 2. Training on Berzelius (4 × H200)
 
-What it does per utterance: decode → mono → resample to 16 kHz (soxr) → normalize transcript → drop if it
-contains digits or non-Vietnamese/Latin characters, or is shorter than 0.5 s / longer than 30 s → write FLAC
-bytes into `data/prepared/<split>/<source>/*.parquet`. A summary table (hours kept / dropped per source)
-is printed at the end and saved to `data/prepared/manifest.json`.
+Berzelius compute nodes have **no outbound internet access**. On the Berzelius **login node**, run once:
+```bash
+# 1. Pull prepared dataset into /proj/<project>/gemma-asr/data/prepared
+hf download <your-org>/<your-private-repo> --repo-type dataset --local-dir /proj/<project>/gemma-asr/data/prepared
 
-- Re-running skips finished shards, so it's safe to restart after an interruption.
-- Disk: raw ≈ 370 GB, prepared ≈ 150 GB. Add `--delete_raw` to delete each raw file once it's converted.
-- Pick sources with `--sources bud500 vlsp2020 fleurs ...`.
-- Test the whole thing on a tiny subset first: `--sources fleurs cv17 fpt_fosd --out_dir data/smoke`.
+# 2. Pre-cache google/embeddinggemma-2 into $HF_HOME
+HF_HOME=/proj/<project>/gemma-asr/hf_cache python -c \
+  "from transformers import AutoModel, AutoTokenizer, AutoFeatureExtractor; \
+   m='google/embeddinggemma-2'; AutoTokenizer.from_pretrained(m); \
+   AutoFeatureExtractor.from_pretrained(m); AutoModel.from_pretrained(m, vision_config=None)"
+```
 
-## 2. Build the unit vocabulary
+Edit `--account` and `PROJ_ROOT` at the top of [scripts/berzelius_train.sh](scripts/berzelius_train.sh) and submit:
+```bash
+sbatch scripts/berzelius_train.sh
+```
+
+Defaults in `berzelius_train.sh`:
+- **Model:** `d_model=768, n_layers=8, n_heads=12, unfreeze_top_k=2` (~120–125M trainable params)
+- **Batch:** `max_batch_seconds=2400` per H200 × 4 GPUs = **9,600 s (~2.67 h) per step**
+- **Schedule:** `40,000` steps (~95k audio hours seen, **~9–12 h wall-clock / 36–48 GPU-h** on 4×H200)
+
+---
+
+## 3. Evaluate & Transcribe
 
 ```bash
-python scripts/build_vocab.py --data_dir data/prepared        # writes data/prepared/units.json
+torchrun --nproc_per_node 4 scripts/evaluate.py --ckpt runs/nordic_en_t2/best.pt --data_dir data/prepared --split test
+python scripts/transcribe.py --ckpt runs/nordic_en_t2/best.pt sample_sv.wav sample_en.mp3
 ```
-
-Prints the vocab size and token coverage. Tokens seen fewer than `--min_count 2` times map to `<unk>`.
-
-## 3. Train (8×H100)
-
-```bash
-torchrun --nproc_per_node 8 scripts/train.py \
-    --data_dir data/prepared --out_dir runs/vi \
-    --max_steps 20000 --max_batch_seconds 1200 --num_workers 10
-```
-
-- `--max_batch_seconds` is padded audio *per GPU* per step, so the global batch is 8 × 1200 s ≈ 2.7 h of audio.
-- Every `--eval_every` (2000) steps it prints WER / CER / WER-without-tones on each `valid` set plus an
-  example ref/hyp, and saves `runs/vi/best.pt` (best average valid WER). `runs/vi/last.pt` is saved every
-  `--save_every` steps. Metrics are also appended to `runs/vi/metrics.jsonl`. Add `--wandb <project>` for W&B.
-- Resume after an interruption with `--resume runs/vi/last.pt`.
-- Every 500 steps the log prints the learned encoder layer weights, which show which encoder layers the reader uses.
-
-**Expected speed.** Measured on one RTX A6000: ~1,300× real time (0.42 s/step at 600 s of audio per batch),
-GPU at 99%, 9.5 GB memory. An H100 should be roughly 2.5-4× faster, so 8×H100 should process about
-25-40k seconds of audio per second. That makes the default 20k steps (~53k hours of audio, ~20 passes over
-the data) take roughly **1.5-2.5 h**. These are estimates; check the `x realtime` value in the log.
-Watch the valid WER: if it stops improving early, stop the run or lower `--max_steps`.
-
-**Data-loader throughput.** At these speeds the loaders must decode ~30k seconds of FLAC per second.
-10 workers per GPU (80 total) is fine on a typical 100+ core H100 node. If the log's `x realtime` is low and
-the GPUs aren't at ~100%, raise `--num_workers`; on machines with fewer cores, lower it.
-
-## 4. Evaluate
-
-```bash
-torchrun --nproc_per_node 8 scripts/evaluate.py --ckpt runs/vi/best.pt --data_dir data/prepared --split test
-# single GPU also works: python scripts/evaluate.py --ckpt runs/vi/best.pt --split test
-```
-
-Prints WER / CER / tone-insensitive WER per test set. WER is computed on space-separated syllables, the
-standard measure for Vietnamese. `--dump hyps.jsonl` writes ref/hyp pairs for error analysis.
-
-## 5. Transcribe
-
-```bash
-python scripts/transcribe.py --ckpt runs/vi/best.pt some_audio.wav podcast.mp3
-```
-
-Any length: long audio is split into ≤30 s chunks at the quietest point near each boundary and decoded in
-batches. Output is lowercase without punctuation, matching the training normalization.
-
-## Smoke-test result (one A6000)
-
-Trained on only 39 h (FLEURS + Common Voice + FPT FOSD), 3000 steps × 600 s batches, ~20 minutes:
-
-| valid set | step 1000 | step 2000 | step 3000 |
-|---|---|---|---|
-| FLEURS: WER / WER without tones | 28.3% / 26.1% | 23.7% / 22.4% | 21.0% / 19.6% |
-| Common Voice: WER / WER without tones | 33.2% / 29.8% | 26.6% / 24.7% | 25.1% / 23.4% |
-
-Tone-only errors are a small part of the total, so the frozen embedding encoder keeps tone information. The
-remaining errors mostly come from having very little training data, which the full ~2,300 h run fixes.
-
-## Experiments worth trying (flags on `train.py`)
-
-| flag | what it tests |
-|---|---|
-| `--unfreeze_top_k 2 --encoder_lr 5e-5` | fine-tune the top encoder layers (slower; can't keep the encoder "untouched") |
-| `--head_init random` | is initializing the head from Gemma's text embeddings actually helping? |
-| `--freeze_head` | pure "nearest token in the model's text space" (only the reader learns) |
-| `--no_layer_mix` | use only the last encoder layer |
-| `--n_layers 8 --d_model 768` | bigger reader |
-| `--source_weights '{"vimd": 3, "fleurs": 3}'` | upsample small or dialect-heavy sources |
-| `--no_specaug` | SpecAugment ablation |
-
-## Notes / limitations
-
-- Utterances containing digits are dropped (no reliable way to know how a number was read aloud), so the
-  model outputs numbers as words. Common Voice / FLEURS lose 0-25% of utterances to this filter.
-- Tone-mark placement is normalized to the old style (hòa, khỏe, thủy) for both training and scoring.
-- Decoding is greedy CTC with no language model. Adding an n-gram LM with beam search (e.g. pyctcdecode) is an
-  easy improvement for later.
-- The encoder looks only backward (no right context), so streaming is possible in principle. The reader as written
-  is bidirectional; make its attention causal or chunked if you want true streaming.

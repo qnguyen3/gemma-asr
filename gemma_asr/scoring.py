@@ -1,4 +1,4 @@
-"""WER / CER / tone-insensitive WER, accumulated as counts so they can be summed across GPUs."""
+"""WER / CER accumulated as counts so they can be summed accurately across GPUs."""
 
 from dataclasses import dataclass, fields
 
@@ -6,7 +6,7 @@ import jiwer
 import torch
 import torch.distributed as dist
 
-from .text import normalize_hypothesis, strip_tones
+from .text import normalize_hypothesis
 
 
 @dataclass
@@ -15,7 +15,6 @@ class ErrorCounts:
     ref_words: int = 0
     char_errors: int = 0
     ref_chars: int = 0
-    word_errors_notone: int = 0
     utts: int = 0
 
     def __iadd__(self, other: "ErrorCounts") -> "ErrorCounts":
@@ -34,7 +33,6 @@ class ErrorCounts:
         return {
             "wer": self.word_errors / max(self.ref_words, 1),
             "cer": self.char_errors / max(self.ref_chars, 1),
-            "wer_notone": self.word_errors_notone / max(self.ref_words, 1),
             "utts": self.utts,
             "ref_words": self.ref_words,
         }
@@ -59,5 +57,4 @@ def score_batch(refs: list[str], hyps: list[str]) -> ErrorCounts:
     hyps = [h for _, h in pairs]
     we, rw = _errors(refs, hyps)
     ce, rc = _char_errors(refs, hyps)
-    we_nt, _ = _errors([strip_tones(r) for r in refs], [strip_tones(h) for h in hyps])
-    return ErrorCounts(we, rw, ce, rc, we_nt, len(pairs))
+    return ErrorCounts(we, rw, ce, rc, len(pairs))
