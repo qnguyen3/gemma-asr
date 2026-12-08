@@ -43,6 +43,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import soundfile as sf
 import soxr
+from tqdm import tqdm
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from gemma_asr.text import normalize_text  # noqa: E402
@@ -785,8 +786,17 @@ def write_pairs_as_shards(
                 for v in rows.values():
                     v.clear()
 
+        n_shards = (len(pairs) + SHARD_TARGET_ROWS - 1) // SHARD_TARGET_ROWS
+        shard_num = shard_idx // SHARD_TARGET_ROWS + 1
         with Pool(workers) as pool:
-            for flac_b, txt_or_err, dur in pool.imap_unordered(_encode_file_pair, chunk, chunksize=16):
+            pbar = tqdm(
+                pool.imap_unordered(_encode_file_pair, chunk, chunksize=16),
+                total=len(chunk),
+                desc=f"encode {source}/{split} {shard_num}/{n_shards}",
+                unit="utt",
+                dynamic_ncols=True,
+            )
+            for flac_b, txt_or_err, dur in pbar:
                 st["in"] += 1
                 if flac_b is None:
                     st[txt_or_err] += 1
@@ -798,6 +808,8 @@ def write_pairs_as_shards(
                 kept_texts.append(txt_or_err)
                 st["out"] += 1
                 hours += dur / 3600
+                if st["out"] % 256 == 0:
+                    pbar.set_postfix(h=f"{cum_hours + hours:.1f}", drop=st["in"] - st["out"])
                 if len(rows["audio"]) >= ROW_GROUP:
                     flush()
         flush()
@@ -1006,7 +1018,7 @@ def consolidate_shards(
         cur_bytes = 0
         part_idx += 1
 
-    for p in sorted(valid):
+    for p in tqdm(sorted(valid), desc=f"pack {source}/{split}", unit="shard", dynamic_ncols=True, leave=False):
         fsize = os.path.getsize(p)
         if writer is None:
             open_next()
@@ -1161,11 +1173,19 @@ def run_hf_parquet_source(source: str, cfg: dict, args, done: dict) -> list[dict
             if not jobs:
                 continue
 
-            t0 = time.time()
+            batch_num = b0 // args.batch_files + 1
+            n_batches = (len(pending) + args.batch_files - 1) // args.batch_files
             batch_out_paths = []
             batch_texts = []
             with Pool(min(args.workers, len(jobs))) as pool:
-                for i, r in enumerate(pool.imap_unordered(process_parquet_job, jobs), 1):
+                pbar = tqdm(
+                    pool.imap_unordered(process_parquet_job, jobs),
+                    total=len(jobs),
+                    desc=f"convert {source}/{split} b{batch_num}/{n_batches}",
+                    unit="shard",
+                    dynamic_ncols=True,
+                )
+                for r in pbar:
                     txts = r.pop("texts", [])
                     batch_texts.extend(txts)
                     sk = shard_key(split, source, r["shard_name"])
@@ -1173,9 +1193,8 @@ def run_hf_parquet_source(source: str, cfg: dict, args, done: dict) -> list[dict
                     results.append(r)
                     if r.get("out", 0) > 0:
                         batch_out_paths.append(r["file"])
-                    if i % 10 == 0 or i == len(jobs):
-                        bh = sum(x["hours"] for x in results if x["source"] == source and x["split"] == split)
-                        print(f"  [convert] {source}/{split} {i}/{len(jobs)} files, {bh:.1f}h total, {time.time() - t0:.0f}s", flush=True)
+                    bh = sum(x["hours"] for x in results if x["source"] == source and x["split"] == split)
+                    pbar.set_postfix(h=f"{bh:.1f}")
 
             append_transcripts(args.out_dir, split, source, batch_texts)
             batch_out_paths = consolidate_shards(
@@ -1256,16 +1275,25 @@ def run_hf_tar_source(source: str, cfg: dict, args, done: dict) -> list[dict]:
             if not jobs:
                 continue
 
-            t0 = time.time()
+            batch_num = b0 // args.batch_files + 1
+            n_batches = (len(pending_tars) + args.batch_files - 1) // args.batch_files
             batch_out_paths, batch_texts = [], []
             with Pool(min(args.workers, len(jobs))) as pool:
-                for i, r in enumerate(pool.imap_unordered(process_tar_job, jobs), 1):
+                pbar = tqdm(
+                    pool.imap_unordered(process_tar_job, jobs),
+                    total=len(jobs),
+                    desc=f"convert-tar {source}/{split} b{batch_num}/{n_batches}",
+                    unit="tar",
+                    dynamic_ncols=True,
+                )
+                for r in pbar:
                     batch_texts.extend(r.pop("texts", []))
                     done[shard_key(split, source, r["shard_name"])] = r
                     results.append(r)
                     if r.get("out", 0) > 0:
                         batch_out_paths.append(r["file"])
-                    print(f"  [convert-tar] {source}/{split} {i}/{len(jobs)} tars, {time.time() - t0:.0f}s", flush=True)
+                    bh = sum(x["hours"] for x in results if x["source"] == source and x["split"] == split)
+                    pbar.set_postfix(h=f"{bh:.1f}")
             append_transcripts(args.out_dir, split, source, batch_texts)
             batch_out_paths = consolidate_shards(
                 batch_out_paths, args.out_dir, split, source, args.target_shard_gb, f"b{b0:05d}"
@@ -1394,10 +1422,11 @@ def main():
     done = load_done(args.out_dir)
     all_results = []
 
-    for s in args.sources:
+    n_src = len(args.sources)
+    for idx, s in enumerate(args.sources, 1):
         cfg = SOURCES[s]
         kind = cfg["kind"]
-        print(f"\n==================== {s} ({cfg['lang']}, {kind}) ====================", flush=True)
+        print(f"\n==================== [{idx}/{n_src}] {s} ({cfg['lang']}, {kind}) ====================", flush=True)
         try:
             if kind == "hf_parquet":
                 all_results += run_hf_parquet_source(s, cfg, args, done)

@@ -163,6 +163,16 @@ class EvalSet:
         self.rows = sorted(rows, key=lambda r: r[2])
         self.hours = sum(r[2] for r in self.rows) / 3600
 
+    def num_batches(self, rank: int = 0, world_size: int = 1, max_batch_seconds: float = 1200.0) -> int:
+        mine = self.rows[rank::world_size]
+        n, cur_len = 0, 0
+        for r in mine:
+            if cur_len and r[2] * (cur_len + 1) > max_batch_seconds:
+                n += 1
+                cur_len = 0
+            cur_len += 1
+        return n + (1 if cur_len else 0)
+
     def batches(self, rank: int = 0, world_size: int = 1, max_batch_seconds: float = 1200.0):
         mine = self.rows[rank::world_size]
         cur = []

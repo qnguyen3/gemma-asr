@@ -14,6 +14,7 @@ from collections import defaultdict
 
 import torch
 import torch.distributed as dist
+from tqdm import tqdm
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from gemma_asr.data import EvalSet, list_shards  # noqa: E402
@@ -53,10 +54,15 @@ def main():
 
     rows = []
     by_lang = defaultdict(list)
-    for name, files in list_shards(args.data_dir, args.split, args.sources).items():
+    shard_items = list(list_shards(args.data_dir, args.split, args.sources).items())
+    for name, files in tqdm(shard_items, desc="Eval sets", unit="set", dynamic_ncols=True, disable=(rank != 0)):
         es = EvalSet(files, args.max_utts or None)
         counts, audio_s, compute_s = ErrorCounts(), 0.0, 0.0
-        for batch in es.batches(rank, world, args.max_batch_seconds):
+        n_batches = es.num_batches(rank, world, args.max_batch_seconds)
+        for batch in tqdm(
+            es.batches(rank, world, args.max_batch_seconds), total=n_batches,
+            desc=f"eval {name}", unit="batch", dynamic_ncols=True, leave=False, disable=(rank != 0),
+        ):
             wav, lens = batch["wav"].to(device), batch["wav_lens"].to(device)
             torch.cuda.synchronize()
             t0 = time.time()

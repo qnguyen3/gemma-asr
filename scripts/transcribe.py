@@ -16,6 +16,7 @@ import numpy as np
 import soundfile as sf
 import soxr
 import torch
+from tqdm import tqdm
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from gemma_asr.data import collate  # noqa: E402
@@ -62,13 +63,14 @@ def main():
     if device.type == "cpu":
         model.float()
 
-    for path in args.audio:
+    for path in tqdm(args.audio, desc="Files", unit="file", dynamic_ncols=True, disable=(len(args.audio) == 1)):
         x = load_audio(path)
         chunks = split_quiet(x, args.chunk_seconds)
         per_batch = max(1, int(args.batch_seconds // args.chunk_seconds))
         texts = []
         t0 = time.time()
-        for i in range(0, len(chunks), per_batch):
+        starts = range(0, len(chunks), per_batch)
+        for i in tqdm(starts, desc=os.path.basename(path), unit="batch", dynamic_ncols=True, leave=False):
             b = collate([(c * 32767).astype(np.int16) for c in chunks[i : i + per_batch]], None, [])
             with torch.no_grad(), torch.autocast(device.type, dtype=dtype, enabled=device.type == "cuda"):
                 logits, lens = model(b["wav"].to(device), b["wav_lens"].to(device))
@@ -76,8 +78,8 @@ def main():
         if device.type == "cuda":
             torch.cuda.synchronize()
         dt = time.time() - t0
-        print(f"==> {path}  ({len(x) / SR:.1f}s audio, {dt:.2f}s, {len(x) / SR / dt:.0f}x realtime)")
-        print(" ".join(t for t in texts if t))
+        tqdm.write(f"==> {path}  ({len(x) / SR:.1f}s audio, {dt:.2f}s, {len(x) / SR / dt:.0f}x realtime)")
+        tqdm.write(" ".join(t for t in texts if t))
 
 
 if __name__ == "__main__":

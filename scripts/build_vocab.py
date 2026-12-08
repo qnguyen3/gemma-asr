@@ -14,6 +14,7 @@ import os
 import sys
 
 import pyarrow.parquet as pq
+from tqdm import tqdm
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from gemma_asr.data import list_shards  # noqa: E402
@@ -36,16 +37,16 @@ def main():
 
     def texts():
         if txt_files:
-            for f in txt_files:
+            for f in tqdm(txt_files, desc="Reading transcripts", unit="file", dynamic_ncols=True):
                 with gzip.open(f, "rt", encoding="utf-8") as fh:
                     for line in fh:
                         s = line.strip()
                         if s:
                             yield s
         else:
-            for files in shards.values():
-                for f in files:
-                    yield from pq.read_table(f, columns=["text"]).column("text").to_pylist()
+            all_files = [f for files in shards.values() for f in files]
+            for f in tqdm(all_files, desc="Reading shards", unit="shard", dynamic_ncols=True):
+                yield from pq.read_table(f, columns=["text"]).column("text").to_pylist()
 
     src_desc = f"{len(txt_files)} transcript logs" if txt_files else f"{sum(len(v) for v in shards.values())} parquet shards"
     print(f"building vocab from {src_desc} (min_count={args.min_count}, max_vocab={args.max_vocab})...", flush=True)

@@ -21,6 +21,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
+from tqdm import tqdm
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from gemma_asr.data import EvalSet, TrainStream, list_shards  # noqa: E402
@@ -97,7 +98,11 @@ def evaluate(model, units, eval_sets, rank, world, device, max_batch_seconds):
     by_lang = defaultdict(list)
     for name, es in eval_sets.items():
         counts, example = ErrorCounts(), None
-        for batch in es.batches(rank, world, max_batch_seconds):
+        n_batches = es.num_batches(rank, world, max_batch_seconds)
+        for batch in tqdm(
+            es.batches(rank, world, max_batch_seconds), total=n_batches,
+            desc=f"eval {name}", unit="batch", dynamic_ncols=True, leave=False, disable=(rank != 0),
+        ):
             wav, lens = batch["wav"].to(device, non_blocking=True), batch["wav_lens"].to(device)
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 logits, out_lens = model(wav, lens)
@@ -109,13 +114,12 @@ def evaluate(model, units, eval_sets, rank, world, device, max_batch_seconds):
         if counts.ref_words:
             by_lang[source_lang(name)].append(results[name]["wer"])
         if rank == 0 and counts.ref_words:
-            print(
+            tqdm.write(
                 f"  [eval] {name:18s} WER {results[name]['wer']:6.2%}  CER {results[name]['cer']:6.2%}  "
-                f"({es.hours:.1f}h)",
-                flush=True,
+                f"({es.hours:.1f}h)"
             )
             if example:
-                print(f"         ref: {example[0]}\n         hyp: {example[1]}", flush=True)
+                tqdm.write(f"         ref: {example[0]}\n         hyp: {example[1]}")
     model.train()
     if results:
         lang_avgs = {lang: sum(ws) / len(ws) for lang, ws in sorted(by_lang.items())}
@@ -125,7 +129,7 @@ def evaluate(model, units, eval_sets, rank, world, device, max_batch_seconds):
         results["avg_wer"] = sum(lang_avgs.values()) / max(len(lang_avgs), 1)
         if rank == 0 and lang_avgs:
             summary = "  ".join(f"{k}:{v:.2%}" for k, v in lang_avgs.items())
-            print(f"  [eval] macro avg WER {results['avg_wer']:6.2%}  ({summary})", flush=True)
+            tqdm.write(f"  [eval] macro avg WER {results['avg_wer']:6.2%}  ({summary})")
     return results
 
 
@@ -136,7 +140,7 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     os.makedirs(args.out_dir, exist_ok=True)
-    log = (lambda *a: print(*a, flush=True)) if rank == 0 else (lambda *a: None)
+    log = (lambda *a: tqdm.write(" ".join(str(x) for x in a))) if rank == 0 else (lambda *a: None)
 
     units_path = args.units or os.path.join(args.data_dir, "units.json")
     units = Units.load(units_path)
@@ -222,6 +226,10 @@ def main():
     metrics_f = open(os.path.join(args.out_dir, "metrics.jsonl"), "a") if rank == 0 else None
     t_last, audio_acc, loss_acc, n_acc, skipped = time.time(), 0.0, 0.0, 0, 0
     data_iter = iter(loader)
+    pbar = tqdm(
+        total=args.max_steps, initial=step, desc="train", unit="step",
+        dynamic_ncols=True, disable=(rank != 0),
+    )
     while step < args.max_steps:
         batch = next(data_iter)
         wav, lens = batch["wav"].to(device, non_blocking=True), batch["wav_lens"].to(device, non_blocking=True)
@@ -242,6 +250,7 @@ def main():
             skipped += 1
         sched.step()
         step += 1
+        pbar.update(1)
 
         audio_acc += float(lens.sum()) / 16000
         loss_acc += loss.item()
@@ -257,6 +266,7 @@ def main():
                 "audio_hours_per_s": audio_all / 3600 / dt, "rtf_x": audio_all / dt, "s_per_step": dt / n_acc,
                 "skipped": skipped, "gpu_mem_gb": torch.cuda.max_memory_allocated() / 1e9,
             }
+            pbar.set_postfix(loss=f"{loss_avg:.3f}", xRT=f"{rec['rtf_x']:.0f}", mem=f"{rec['gpu_mem_gb']:.0f}G")
             if model.layer_logits is not None and step % (args.log_every * 10) == 0:
                 rec["layer_weights"] = [round(x, 3) for x in torch.softmax(model.layer_logits.float(), 0).tolist()]
             log(
@@ -293,6 +303,7 @@ def main():
         if step % args.save_every == 0 or step == args.max_steps:
             save("last.pt")
 
+    pbar.close()
     log("done.")
     if dist.is_initialized():
         dist.barrier()
