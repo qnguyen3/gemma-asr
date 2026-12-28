@@ -3,7 +3,9 @@
 torch>=2.6
 transformers>=5.19      # EmbeddingGemma 2 support
 huggingface_hub[hf_xet]
+requests                # streaming shards from Hugging Face
 pyarrow
+av                      # Opus encoding in prepare_data.py
 soundfile>=0.12          # libsndfile >= 1.1 for mp3 decoding
 soxr
 numpy
@@ -11,3 +13,4 @@ jiwer>=3.0
 sentencepiece
 tokenizers
 tqdm
+wandb

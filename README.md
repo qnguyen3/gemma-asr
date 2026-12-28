@@ -21,6 +21,7 @@ multilingual CTC ASR model covering **Swedish (`sv`)**, **English (`en`)**, **Da
 gemma_asr/
   text.py      Nordic + English normalization (NFC, lowercase, åäöæø + Latin, apostrophes, tag/digit filter)
   features.py  batched GPU log-mel matching the HF feature extractor
+  hub.py       reads shards directly from a Hugging Face dataset, with retries and read-ahead
   units.py     CTC unit inventory (subset of Gemma tokens, supports --max_vocab)
   model.py     GemmaCTC: encoder (with --unfreeze_top_k) + reader + head, greedy CTC decoding
   data.py      sharded streaming train loader with duration-bucketed dynamic batches; eval sets
@@ -32,6 +33,8 @@ scripts/
   train.py            DDP training with per-language macro-WER tracking
   evaluate.py         per-dataset & per-language WER / CER table
   transcribe.py       transcribe audio files of any length
+  find_batch.py       largest batch that fits on a GPU
+  cosmos/             setup, test and A100 job scripts for LUNARC COSMOS (streams data from Hugging Face)
   berzelius_train.sh  4×H200 Slurm batch script for Berzelius Hopper (offline compute node ready)
 ```
 
@@ -54,15 +57,17 @@ Accept 1-click auto-approved terms on Hugging Face before starting:
 
 *(Optional Kielipankki corpora for Finnish: download `fi-parliament-asr` and `Lahjoita puhetta` from [kielipankki.fi](https://www.kielipankki.fi/) and unpack into `data/external/fi_parl_kielipankki` and `data/external/fi_lahjoita`.)*
 
-### Default Tier 2 Sources (~35,000 h target, ~2.3 TB prepared FLAC)
+Train audio is stored as ~48 kbps Opus (`--opus_kbps`, 0 = FLAC); valid/test audio is always FLAC.
 
-| Language | Sources included by default | Tier 2 target |
+### Default Tier 2 Sources (42,237 h of training audio, 1.08 TB prepared with Opus train audio)
+
+| Language | Sources included by default | Prepared train hours |
 | :--- | :--- | :--- |
-| **Swedish (`sv`)** | `sv_rixvox2` (540 shards ≈ 13k h), `sv_nst` (378 h), `sv_yodas_granary`, `sv_cv17`, `sv_fleurs`, `sv_klang` (eval) | **~14,000 h** |
-| **English (`en`)** | `en_loquacious` (1,500 shards ≈ 6k h), `en_gigaspeech` L (2.5k h), `en_spgispeech` (56 shards ≈ 2k h), `en_librispeech` (960 h), `en_voxpopuli` (543 h), `en_ami` (100 h), `en_cv17` (40 shards ≈ 400 h), `en_earnings22` (eval), `en_fleurs` | **~12,000 h** |
-| **Danish (`da`)** | `da_unified` (FT Speech + NST + CV + VoxPopuli + CoRal), `da_coral3`, `da_yodas_granary`, `da_cv17`, `da_fleurs`, `da_alvenir_eval` (eval) | **~3,000 h** |
-| **Norwegian (`no`)** | `no_ssc` (Stortinget SSC v1.0, 66 GB direct download, capped at 2.4k h), `no_nst` (540 h), `no_npsc` (140 h), `no_samtale` (24 h), `no_fleurs` | **~3,000 h** |
-| **Finnish (`fi`)** | `fi_parl_kielipankki` (2.2k h, local Kielipankki), `fi_lahjoita` (1.6k h, local Kielipankki ACA), `fi_yodas_granary`, `fi_eduskunta_hf`, `fi_voxpopuli` (27 h), `fi_cv17`, `fi_fleurs`, `fi_parl_eval` (Zenodo eval) | **~3,000 h** |
+| **Swedish (`sv`)** | `sv_rixvox2` (540 shards, 10.3k h after filtering), `sv_nst` (378 h), `sv_yodas_granary`, `sv_cv17`, `sv_fleurs`, `sv_klang` (eval) | **10,750 h** |
+| **English (`en`)** | `en_loquacious` (1,500 shards, 8.4k h), `en_gigaspeech` L (2.5k h), `en_spgispeech` (56 shards ≈ 2k h), `en_librispeech` (960 h), `en_voxpopuli` (543 h), `en_ami` (100 h), `en_cv17` (40 shards ≈ 400 h), `en_earnings22` (eval), `en_fleurs` | **14,956 h** |
+| **Danish (`da`)** | `da_unified` (12k h: FT Speech + NST + CV + VoxPopuli + CoRal; already contains the train parts of the next two), `da_coral3`, `da_cv17`, `da_yodas_granary`, `da_fleurs`, `da_alvenir_eval` (eval) | **12,588 h** |
+| **Norwegian (`no`)** | `no_ssc` (Stortinget SSC v1.0, 66 GB direct download, capped at 2.4k h), `no_nst` (823 h, two microphones), `no_npsc` (140 h), `no_samtale` (24 h), `no_fleurs` | **3,443 h** |
+| **Finnish (`fi`)** | `fi_parl_kielipankki` (2.2k h, local Kielipankki), `fi_lahjoita` (1.6k h, local Kielipankki ACA), `fi_yodas_granary`, `fi_eduskunta_hf`, `fi_voxpopuli` (27 h), `fi_cv17`, `fi_fleurs`, `fi_parl_eval` (Zenodo eval) | **500 h** (without the two Kielipankki corpora) |
 
 Pass `--no_caps` to remove Tier 2 shard/hour caps (full Tier 3 ~65k h scale).
 
@@ -105,7 +110,33 @@ hf upload <your-org>/<your-private-repo> data/prepared/units.json units.json --r
 
 ---
 
-## 2. Training on Berzelius (4 × H200)
+## 2. Training on LUNARC COSMOS (A100, data streamed from Hugging Face)
+
+```bash
+export PROJ_ROOT=/lunarc/nobackup/projects/<project>/gemma-asr
+git clone -b nordics_training <this-repo> $PROJ_ROOT/repo && cd $PROJ_ROOT/repo
+bash scripts/cosmos/setup.sh             # login node, once: Python environment, Hugging Face login, encoder
+$PROJ_ROOT/env/bin/wandb login           # optional, for live metrics
+
+bash scripts/cosmos/test_a40.sh          # in a terminal on an A40 node (LUNARC HPC Desktop, interactive use only)
+sbatch scripts/cosmos/test_a40.sh        # or the same test as a job on a 40 GB A100
+
+sbatch scripts/cosmos/train_a100.sbatch  # A100 80 GB; add --nodes=2 for two GPUs
+sbatch scripts/cosmos/train_a100i.sbatch # A100 40 GB
+```
+
+Add `-A <project>` to `sbatch` if you belong to several projects. Set `BATCH_SECONDS` to the batch size the test reports
+for the same kind of GPU; the number of accumulated batches follows, so that a step stays at about 9,600 s of audio.
+Other settings: `OUT_DIR`, `MAX_STEPS`, `NUM_WORKERS`, `LOCAL_CACHE=0`, `EXTRA_ARGS`.
+
+- **Resuming:** submit the same command again. Model, optimizer, position in the data and wandb run continue from
+  `last.pt`, which is written every 30 minutes and 15 minutes before the time limit. `best.pt` has the lowest macro WER.
+- **Stopping early:** `touch $OUT_DIR/STOP` saves and stops; `scancel` loses the work since the last save.
+- **Language balance:** `configs/source_weights.json` sets how often each source is used per pass (0 = never).
+
+---
+
+## 2b. Training on Berzelius (4 × H200)
 
 Berzelius compute nodes have **no outbound internet access**. On the Berzelius **login node**, run once:
 ```bash
