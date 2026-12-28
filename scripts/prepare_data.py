@@ -1,9 +1,11 @@
 #!/usr/bin/env python
-"""Download and convert Tier 2 Nordic + English ASR datasets (sv, en, da, no, fi) to uniform FLAC Parquet shards.
+"""Download and convert Tier 2 Nordic + English ASR datasets (sv, en, da, no, fi) to uniform Parquet shards.
+
+Train audio is stored as Opus (`--opus_kbps`, default 48; 0 = FLAC). Valid/test audio is always lossless FLAC.
 
 Designed for high-throughput, disk-bounded preparation on a Hetzner CCX63 (48 vCPUs, 192 GB RAM, 960 GB NVMe, 10 Gbps):
   * Processes Hugging Face datasets in bounded shard batches (`--batch_files`, default 48) so peak disk stays <300 GB.
-  * Supports HF Parquet (`main` and `refs/convert/parquet`), HF tar+JSONL archives (NbAiLab NST/NPSC, NB Samtale),
+  * Supports HF Parquet, HF Arrow (`datasets.save_to_disk` repos), HF tar+JSONL archives (NbAiLab NST/NPSC, NB Samtale),
     and external archives (Stortinget SSC, Aalto Finnish Parliament Zenodo/Kielipankki, Lahjoita puhetta).
   * Resumable across interruptions and even after `--delete_prepared` via `done_shards.json` + `.stats.json`.
   * Saves lightweight gzipped train transcripts (`<out_dir>/transcripts/train/<source>.txt.gz`) so `build_vocab.py`
@@ -24,9 +26,11 @@ import argparse
 import fnmatch
 import glob
 import gzip
+import hashlib
 import io
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -38,6 +42,7 @@ import zipfile
 from collections import Counter
 from multiprocessing import Pool
 
+import av
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -58,7 +63,7 @@ AUDIO_EXTS = (".wav", ".flac", ".mp3", ".ogg", ".opus", ".m4a", ".mp4", ".webm",
 #
 # Fields:
 #   lang:         sv | en | da | no | fi
-#   kind:         hf_parquet | hf_tar | external_ssc | external_fi_parl_eval | external_local
+#   kind:         hf_parquet (.parquet or .arrow files) | hf_tar | external_ssc | external_fi_parl_eval | external_local
 #   repo:         Hugging Face dataset repo ID (for hf_* kinds)
 #   revision:     optional git revision (e.g. "refs/convert/parquet")
 #   audio:        audio column name in Parquet (default "audio")
@@ -78,18 +83,19 @@ SOURCES = {
         splits={"train": ["data/rixvox_*.parquet"]},
         max_shards=540, rixvox_filter=True, restricted=False,
     ),
-    # ~378 h studio read Swedish across dialects (converted parquet branch on HF).
+    # ~378 h studio read Swedish across dialects (Arrow files; the auto-converted parquet branch is only partial).
     "sv_nst": dict(
-        lang="sv", kind="hf_parquet", repo="KTH/nst", revision="refs/convert/parquet",
+        lang="sv", kind="hf_parquet", repo="KTH/nst",
         text=("text", "text_normalised"), audio="audio",
-        splits={"train": ["default/train/*.parquet"]},
+        splits={"train": ["train/data-*.arrow"]},
         restricted=False,
     ),
-    # Cleaned YouTube Swedish (Whisper-large-v3 + Qwen2.5 punctuation/filtering).
+    # Cleaned YouTube Swedish (Whisper-large-v3 + Qwen2.5 punctuation/filtering). `ast` rows also carry an English
+    # translation, but their `text` is the source-language transcript, and they are most of the hours.
     "sv_yodas_granary": dict(
         lang="sv", kind="hf_parquet", repo="espnet/yodas-granary",
         text="text", audio="audio",
-        splits={"train": ["data/sv000/asr_only/*.parquet"]},
+        splits={"train": ["data/sv000/asr_only/*.parquet", "data/sv000/ast/*.parquet"]},
         restricted=False,
     ),
     # Common Voice 17 Swedish (~45 h validated).
@@ -137,8 +143,8 @@ SOURCES = {
         text="text", audio="wav",
         splits={
             "train": ["large/train-*.parquet"],
-            "valid": ["medium/dev-*.parquet"],
-            "test": ["medium/test-*.parquet"],
+            "valid": ["dev/dev-*.parquet"],
+            "test": ["test/test-*.parquet"],
         },
         max_shards=1500, restricted=False,
     ),
@@ -251,7 +257,7 @@ SOURCES = {
     "da_yodas_granary": dict(
         lang="da", kind="hf_parquet", repo="espnet/yodas-granary",
         text="text", audio="audio",
-        splits={"train": ["data/da000/asr_only/*.parquet"]},
+        splits={"train": ["data/da000/asr_only/*.parquet", "data/da000/ast/*.parquet"]},
         restricted=False,
     ),
     # Common Voice 17 Danish (~13 h).
@@ -342,14 +348,14 @@ SOURCES = {
     "fi_yodas_granary": dict(
         lang="fi", kind="hf_parquet", repo="espnet/yodas-granary",
         text="text", audio="audio",
-        splits={"train": ["data/fi000/asr_only/*.parquet"]},
+        splits={"train": ["data/fi000/asr_only/*.parquet", "data/fi000/ast/*.parquet"]},
         restricted=False,
     ),
-    # Eduskunta ASR (HF subset, quick pull).
+    # Eduskunta ASR (~420 h). Audio is only in the Arrow files; the repo's parquet files have empty audio bytes.
     "fi_eduskunta_hf": dict(
         lang="fi", kind="hf_parquet", repo="samuli/eduskunta-asr",
         text="transcription", audio="audio",
-        splits={"train": ["parquet/train.parquet"], "test": ["parquet/test.parquet"]},
+        splits={"train": ["train/data-*.arrow"], "test": ["test/data-*.arrow"]},
         restricted=False,
     ),
     # VoxPopuli Finnish (~27 h EU Parliament).
@@ -462,6 +468,30 @@ def encode_flac(x: np.ndarray) -> bytes:
     return buf.getvalue()
 
 
+def encode_opus(x: np.ndarray, kbps: int) -> bytes:
+    """16 kHz mono Ogg/Opus via PyAV. Complexity 5 is ~10x faster than libsndfile's encoder at similar fidelity."""
+    buf = io.BytesIO()
+    pcm = (np.clip(x, -1.0, 1.0) * 32767.0).astype(np.int16)
+    # Default 1 s pages put short clips in a single Ogg page, which libsndfile rejects or decodes to a wrong length.
+    with av.open(buf, "w", format="ogg", options={"page_duration": "200000"}) as out:
+        stream = out.add_stream("libopus", rate=SR, layout="mono", options={"compression_level": "5"})
+        stream.codec_context.bit_rate = kbps * 1000
+        frame = av.AudioFrame.from_ndarray(pcm[None], format="s16", layout="mono")
+        frame.sample_rate = SR
+        out.mux(stream.encode(frame))
+        out.mux(stream.encode(None))
+    return buf.getvalue()
+
+
+def encode_audio(x: np.ndarray, opus_kbps: int) -> bytes:
+    return encode_opus(x, opus_kbps) if opus_kbps > 0 else encode_flac(x)
+
+
+def split_kbps(args, split: str) -> int:
+    """Only train audio is lossy; valid/test stay FLAC so scores reflect uncompressed audio."""
+    return args.opus_kbps if split == "train" else 0
+
+
 def extract_audio_array(audio_obj) -> np.ndarray | None:
     """Handle HF Parquet audio structs: {'bytes': ..., 'path': ...} or {'array': ..., 'sampling_rate': ...}."""
     if not isinstance(audio_obj, dict):
@@ -530,18 +560,74 @@ def shard_key(split: str, source: str, shard_name: str) -> str:
     return f"{split}/{source}/{shard_name}"
 
 
+def load_converted(stats_path: str, out_path: str) -> dict:
+    """Result of a shard converted by an interrupted run, including its texts for the transcript log."""
+    with open(stats_path) as f:
+        result = json.load(f)
+    result["texts"] = pq.read_table(out_path, columns=["text"]).column("text").to_pylist()
+    return result
+
+
+def open_columnar(path: str):
+    """Return (column names, fn(columns) -> iterator of small record batches) for a .parquet or .arrow file."""
+    if path.endswith(".arrow"):
+        reader = pa.ipc.open_stream(pa.memory_map(path))
+
+        def batches(cols):
+            for big in reader:
+                for i in range(0, big.num_rows, 64):
+                    yield big.slice(i, 64).select(cols)
+
+        return reader.schema.names, batches
+    meta = pq.ParquetFile(path)
+
+    def row_groups(cols):
+        # One row group per reader: a single iter_batches() call keeps most of the file in memory.
+        for rg in range(meta.metadata.num_row_groups):
+            with pq.ParquetFile(path) as pf:
+                yield from pf.iter_batches(batch_size=64, row_groups=[rg], columns=cols)
+            pa.default_memory_pool().release_unused()
+
+    return meta.schema_arrow.names, row_groups
+
+
 # ---------------------------------------------------------------------------
-# Worker: convert one input HF Parquet file -> one uniform FLAC Parquet shard
+# Worker: convert one input HF Parquet/Arrow file -> one uniform Parquet shard
 # ---------------------------------------------------------------------------
+def job_memory_gb(path: str) -> float:
+    """Rough peak memory of one worker: base plus about 2.2x its largest row group (measured)."""
+    size = os.path.getsize(path) / 1e9
+    if path.endswith(".parquet"):
+        m = pq.ParquetFile(path).metadata
+        groups = [sum(m.row_group(i).column(j).total_compressed_size for j in range(m.num_columns)) for i in range(m.num_row_groups)]
+        return 1.3 + 2.2 * max(groups, default=0) / 1e9
+    if path.endswith(".arrow"):  # memory-mapped
+        return 1.2
+    return 0.8 + 2.0 * size
+
+
+def fit_workers(paths: list[str], workers: int, budget_gb: float) -> int:
+    """Largest worker count whose heaviest possible mix of jobs stays inside budget_gb."""
+    need = sorted((job_memory_gb(p) for p in paths if os.path.exists(p)), reverse=True)
+    n, total = 0, 0.0
+    for gb in need[:workers]:
+        if n and total + gb > budget_gb:
+            break
+        n, total = n + 1, total + gb
+    n = max(1, min(workers, len(paths)) if n == len(need) else n)
+    if n < min(workers, len(paths)):
+        print(f"[memory] using {n} workers (large input files)", flush=True)
+    return n
+
+
 def process_parquet_job(job: tuple) -> dict:
     (
         source, split, in_path, out_path, audio_spec, text_spec,
-        rixvox_filter, min_dur, max_dur, delete_raw,
+        rixvox_filter, min_dur, max_dur, delete_raw, opus_kbps,
     ) = job
     stats_path = out_path + ".stats.json"
     if os.path.exists(stats_path) and os.path.exists(out_path):
-        with open(stats_path) as f:
-            return json.load(f)
+        return load_converted(stats_path, out_path)
 
     st = Counter()
     hours = 0.0
@@ -557,8 +643,7 @@ def process_parquet_job(job: tuple) -> dict:
             for v in rows.values():
                 v.clear()
 
-    pf = pq.ParquetFile(in_path)
-    avail = pf.schema_arrow.names
+    avail, iter_batches = open_columnar(in_path)
     audio_col = pick_col(avail, audio_spec)
     text_col = pick_col(avail, text_spec)
     cols = [audio_col, text_col]
@@ -569,7 +654,7 @@ def process_parquet_job(job: tuple) -> dict:
     if extra_lang:
         cols.append("lang_prob_sv")
 
-    for batch in pf.iter_batches(batch_size=64, columns=cols):
+    for batch in iter_batches(cols):
         audios = batch.column(audio_col).to_pylist()
         texts = batch.column(text_col).to_pylist()
         silences = batch.column("is_silence").to_pylist() if extra_silence else [False] * len(audios)
@@ -596,7 +681,7 @@ def process_parquet_job(job: tuple) -> dict:
             if dur < min_dur or dur > max_dur:
                 st["skip_duration"] += 1
                 continue
-            rows["audio"].append(encode_flac(x))
+            rows["audio"].append(encode_audio(x, opus_kbps))
             rows["text"].append(norm)
             rows["duration"].append(dur)
             rows["source"].append(source)
@@ -645,15 +730,16 @@ def _load_jsonl_map(json_paths: list[str], audio_key: str, text_key: str) -> dic
                 stem = os.path.splitext(base)[0]
                 mapping[base] = txt
                 mapping[stem] = txt
+                if rec.get("pid"):  # NST archives name clips <pid>_<file>
+                    mapping[f"{rec['pid']}_{stem}"] = txt
     return mapping
 
 
 def process_tar_job(job: tuple) -> dict:
-    source, split, tar_path, json_paths, out_path, audio_key, text_key, min_dur, max_dur, delete_raw = job
+    source, split, tar_path, json_paths, out_path, audio_key, text_key, min_dur, max_dur, delete_raw, opus_kbps = job
     stats_path = out_path + ".stats.json"
     if os.path.exists(stats_path) and os.path.exists(out_path):
-        with open(stats_path) as f:
-            return json.load(f)
+        return load_converted(stats_path, out_path)
 
     lookup = _load_jsonl_map(json_paths, audio_key, text_key)
     st = Counter()
@@ -698,7 +784,7 @@ def process_tar_job(job: tuple) -> dict:
             if dur < min_dur or dur > max_dur:
                 st["skip_duration"] += 1
                 continue
-            rows["audio"].append(encode_flac(x))
+            rows["audio"].append(encode_audio(x, opus_kbps))
             rows["text"].append(norm)
             rows["duration"].append(dur)
             rows["source"].append(source)
@@ -730,8 +816,8 @@ def process_tar_job(job: tuple) -> dict:
 # Generic streaming shard writer for external archives (SSC, Zenodo, Kielipankki)
 # ---------------------------------------------------------------------------
 def _encode_file_pair(item: tuple) -> tuple[bytes, str, float] | tuple[None, str, float]:
-    """Multiprocessing helper: (audio_path, raw_text, min_dur, max_dur) -> (flac_bytes, norm_text, dur)."""
-    audio_path, raw_text, min_dur, max_dur = item
+    """Multiprocessing helper: (audio_path, raw_text, min_dur, max_dur, opus_kbps) -> (audio_bytes, norm_text, dur)."""
+    audio_path, raw_text, min_dur, max_dur, opus_kbps = item
     norm = normalize_text(raw_text or "")
     if norm is None:
         return None, "skip_text", 0.0
@@ -742,7 +828,7 @@ def _encode_file_pair(item: tuple) -> tuple[bytes, str, float] | tuple[None, str
     dur = len(x) / SR
     if dur < min_dur or dur > max_dur:
         return None, "skip_duration", 0.0
-    return encode_flac(x), norm, dur
+    return encode_audio(x, opus_kbps), norm, dur
 
 
 def write_pairs_as_shards(
@@ -756,6 +842,7 @@ def write_pairs_as_shards(
     max_hours: float,
     done: dict,
     upload_cb,
+    opus_kbps: int,
 ) -> list[dict]:
     """Convert a list of (audio_path, raw_text) pairs in parallel into SHARD_TARGET_ROWS Parquet shards."""
     results = []
@@ -770,7 +857,7 @@ def write_pairs_as_shards(
             cum_hours += done[sk].get("hours", 0.0)
             results.append(done[sk])
             continue
-        chunk = [(ap, txt, min_dur, max_dur) for ap, txt in pairs[shard_idx : shard_idx + SHARD_TARGET_ROWS]]
+        chunk = [(ap, txt, min_dur, max_dur, opus_kbps) for ap, txt in pairs[shard_idx : shard_idx + SHARD_TARGET_ROWS]]
         st = Counter()
         hours = 0.0
         kept_texts: list[str] = []
@@ -866,6 +953,70 @@ def _parse_eaf_text(eaf_path: str) -> str:
     return " ".join(parts)
 
 
+# Stortinget (SSC) session days used by the NPSC eval/test sets: never train on them.
+SSC_HELDOUT_DATES = {
+    "2017-02-07", "2017-02-09", "2017-11-22", "2017-12-19", "2018-01-09",
+    "2018-02-01", "2018-03-07", "2018-05-30", "2018-06-11",
+}
+SSC_MIN_AGREEMENT = 0.8
+_SSC_FILLER = re.compile(r"e{2,}|e*h+m*|m+")
+
+
+def _ssc_words(text: str) -> list[str]:
+    return [w for w in re.findall(r"[^\W\d_]+", text.lower()) if not _SSC_FILLER.fullmatch(w)]
+
+
+def discover_ssc_pairs(data_dir: str) -> list[tuple[str, str]]:
+    """Stortinget Speech Corpus: machine transcripts in Bokmal and Nynorsk plus the official proceedings.
+
+    Keeps the variant sharing most word bigrams with that day's proceedings, if the share is at least
+    SSC_MIN_AGREEMENT. Fillers are removed. The order is a fixed shuffle, so an hour cap covers all years.
+    """
+    audio = {}
+    for dirpath, _, filenames in os.walk(os.path.join(data_dir, "audio")):
+        for fn in filenames:
+            audio[os.path.splitext(fn)[0]] = os.path.join(dirpath, fn)
+    pairs, st = [], Counter()
+    for meta_p in sorted(glob.glob(os.path.join(data_dir, "transcriptions", "json", "*.json"))):
+        proceedings: dict[str, set] = {}
+        with open(meta_p, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                if rec["date"] in SSC_HELDOUT_DATES:
+                    st["heldout"] += 1
+                    continue
+                ap = audio.get(rec["file"])
+                if ap is None:
+                    st["no_audio"] += 1
+                    continue
+                pf = rec["proceedingsfile"]
+                if pf not in proceedings:
+                    pp = os.path.join(data_dir, "proceedings", pf or "")
+                    w = []
+                    if os.path.isfile(pp):
+                        with open(pp, encoding="utf-8", errors="replace") as g:
+                            w = _ssc_words(g.read())
+                    proceedings[pf] = set(zip(w, w[1:]))
+                best, best_score = None, 0.0
+                for k in ("text_bm", "text_nn"):
+                    w = _ssc_words(rec.get(k) or "")
+                    if len(w) < 3:
+                        continue
+                    score = sum(b in proceedings[pf] for b in zip(w, w[1:])) / (len(w) - 1)
+                    if score > best_score:
+                        best, best_score = " ".join(w), score
+                if best is None or best_score < SSC_MIN_AGREEMENT:
+                    st["low_agreement"] += 1
+                    continue
+                pairs.append((ap, best))
+    st["kept"] = len(pairs)
+    print(f"[ssc] {dict(st)}", flush=True)
+    random.Random(0).shuffle(pairs)
+    return pairs
+
+
 def discover_local_audio_text_pairs(root_dir: str) -> list[tuple[str, str]]:
     """Auto-discover (audio_path, transcript) pairs in an unpacked external corpus directory.
 
@@ -878,6 +1029,11 @@ def discover_local_audio_text_pairs(root_dir: str) -> list[tuple[str, str]]:
     pairs: list[tuple[str, str]] = []
     if not os.path.isdir(root_dir):
         return pairs
+
+    # 0. Stortinget Speech Corpus
+    ssc_dir = os.path.join(root_dir, "data")
+    if os.path.isdir(os.path.join(ssc_dir, "transcriptions", "json")) and os.path.isdir(os.path.join(ssc_dir, "proceedings")):
+        return discover_ssc_pairs(ssc_dir)
 
     # 1. Kaldi-style directories (wav.scp + text, without sub-file segments)
     for wav_scp in glob.glob(os.path.join(root_dir, "**", "wav.scp"), recursive=True):
@@ -986,7 +1142,7 @@ def discover_local_audio_text_pairs(root_dir: str) -> list[tuple[str, str]]:
 def consolidate_shards(
     out_paths: list[str], out_dir: str, split: str, source: str, target_gb: float, batch_tag: str
 ) -> list[str]:
-    """Stream-merge small FLAC Parquet shards into ~target_gb Parquet files (zero audio re-encoding)."""
+    """Stream-merge small Parquet shards into ~target_gb Parquet files (zero audio re-encoding)."""
     valid = [p for p in out_paths if os.path.exists(p)]
     if target_gb <= 0 or len(valid) <= 1:
         return valid
@@ -1045,6 +1201,15 @@ def consolidate_shards(
 # ---------------------------------------------------------------------------
 # Upload / Rsync + Cleanup (keeps CCX63 disk usage bounded!)
 # ---------------------------------------------------------------------------
+def batch_tag(names: list[str]) -> str:
+    """Stable id for a batch of input shards.
+
+    Unique across resumed runs (a positional index restarts at 0 and would overwrite earlier packs), but identical
+    when the same unfinished batch is retried, so a retry replaces its own partial output.
+    """
+    return hashlib.sha1("\n".join(sorted(names)).encode()).hexdigest()[:12]
+
+
 def make_uploader(args, cfg: dict):
     restricted = cfg.get("restricted", False)
     want_hf = bool(args.upload_repo)
@@ -1091,7 +1256,7 @@ def make_uploader(args, cfg: dict):
             src_dir = os.path.join(args.out_dir, split, source) + "/"
             dst_dir = f"{args.rsync_dest.rstrip('/')}/{split}/{source}/"
             print(f"[rsync] {source}/{split}: {len(out_paths)} shards -> {dst_dir}", flush=True)
-            subprocess.run(["rsync", "-av", "--partial", "--include=*.parquet", "--exclude=*", src_dir, dst_dir], check=True)
+            subprocess.run(["rsync", "-av", "--mkpath", "--partial", "--include=*.parquet", "--exclude=*", src_dir, dst_dir], check=True)
 
         if args.delete_prepared and (want_hf or args.rsync_dest):
             for p in out_paths:
@@ -1117,7 +1282,9 @@ def run_hf_parquet_source(source: str, cfg: dict, args, done: dict) -> list[dict
         patterns = cfg["splits"].get(split, [])
         if not patterns:
             continue
-        matched = sorted(set(f for f in all_remote if f.endswith(".parquet") and any(fnmatch.fnmatch(f, p) for p in patterns)))
+        matched = sorted(set(f for f in all_remote if f.endswith((".parquet", ".arrow")) and any(fnmatch.fnmatch(f, p) for p in patterns)))
+        if not matched:
+            raise RuntimeError(f"no files in {cfg['repo']} match {patterns} (split {split})")
         if split == "train" and not args.no_caps and cfg.get("max_shards"):
             matched = matched[: cfg["max_shards"]]
         if args.max_files_per_source:
@@ -1167,7 +1334,7 @@ def run_hf_parquet_source(source: str, cfg: dict, args, done: dict) -> list[dict
                     source, split, in_path, out_path,
                     cfg.get("audio", "audio"), cfg["text"],
                     cfg.get("rixvox_filter", False),
-                    args.min_dur, args.max_dur, args.delete_raw,
+                    args.min_dur, args.max_dur, args.delete_raw, split_kbps(args, split),
                 ))
             jobs.sort(key=lambda j: -os.path.getsize(j[2]) if os.path.exists(j[2]) else 0)
             if not jobs:
@@ -1177,7 +1344,7 @@ def run_hf_parquet_source(source: str, cfg: dict, args, done: dict) -> list[dict
             n_batches = (len(pending) + args.batch_files - 1) // args.batch_files
             batch_out_paths = []
             batch_texts = []
-            with Pool(min(args.workers, len(jobs))) as pool:
+            with Pool(fit_workers([j[2] for j in jobs], args.workers, args.memory_gb)) as pool:
                 pbar = tqdm(
                     pool.imap_unordered(process_parquet_job, jobs),
                     total=len(jobs),
@@ -1196,11 +1363,11 @@ def run_hf_parquet_source(source: str, cfg: dict, args, done: dict) -> list[dict
                     bh = sum(x["hours"] for x in results if x["source"] == source and x["split"] == split)
                     pbar.set_postfix(h=f"{bh:.1f}")
 
-            append_transcripts(args.out_dir, split, source, batch_texts)
             batch_out_paths = consolidate_shards(
-                batch_out_paths, args.out_dir, split, source, args.target_shard_gb, f"b{b0:05d}"
+                batch_out_paths, args.out_dir, split, source, args.target_shard_gb, batch_tag([n for _, n in batch])
             )
             upload_cb(source, split, batch_out_paths)
+            append_transcripts(args.out_dir, split, source, batch_texts)
             save_done(args.out_dir, done)
     return results
 
@@ -1220,6 +1387,8 @@ def run_hf_tar_source(source: str, cfg: dict, args, done: dict) -> list[dict]:
             continue
         matched = sorted(set(f for f in all_remote if any(fnmatch.fnmatch(f, p) for p in patterns)))
         tars = [f for f in matched if f.endswith(".tar.gz")]
+        if not tars:
+            raise RuntimeError(f"no files in {cfg['repo']} match {patterns} (split {split})")
         jsons = [f for f in matched if f.endswith(".json") or f.endswith(".jsonl")]
         if args.max_files_per_source:
             tars = tars[: args.max_files_per_source]
@@ -1228,7 +1397,7 @@ def run_hf_tar_source(source: str, cfg: dict, args, done: dict) -> list[dict]:
         for tf in tars:
             safe_name = os.path.splitext(os.path.splitext(tf.replace("/", "__"))[0])[0] + ".parquet"
             sk = shard_key(split, source, safe_name)
-            if sk in done:
+            if sk in done and done[sk].get("out", 0) > 0:  # redo archives that yielded nothing
                 results.append(done[sk])
             else:
                 pending_tars.append((tf, safe_name))
@@ -1270,7 +1439,7 @@ def run_hf_tar_source(source: str, cfg: dict, args, done: dict) -> list[dict]:
                 jobs.append((
                     source, split, tar_path, jlist, out_path,
                     cfg["audio_key"], cfg["text_key"],
-                    args.min_dur, args.max_dur, args.delete_raw,
+                    args.min_dur, args.max_dur, args.delete_raw, split_kbps(args, split),
                 ))
             if not jobs:
                 continue
@@ -1294,11 +1463,11 @@ def run_hf_tar_source(source: str, cfg: dict, args, done: dict) -> list[dict]:
                         batch_out_paths.append(r["file"])
                     bh = sum(x["hours"] for x in results if x["source"] == source and x["split"] == split)
                     pbar.set_postfix(h=f"{bh:.1f}")
-            append_transcripts(args.out_dir, split, source, batch_texts)
             batch_out_paths = consolidate_shards(
-                batch_out_paths, args.out_dir, split, source, args.target_shard_gb, f"b{b0:05d}"
+                batch_out_paths, args.out_dir, split, source, args.target_shard_gb, batch_tag([n for _, n in batch])
             )
             upload_cb(source, split, batch_out_paths)
+            append_transcripts(args.out_dir, split, source, batch_texts)
             save_done(args.out_dir, done)
     return results
 
@@ -1323,7 +1492,7 @@ def run_external_ssc(source: str, cfg: dict, args, done: dict) -> list[dict]:
     upload_cb = make_uploader(args, cfg)
     res = write_pairs_as_shards(
         source, "train", pairs, args.out_dir, args.workers,
-        args.min_dur, args.max_dur, max_h, done, upload_cb,
+        args.min_dur, args.max_dur, max_h, done, upload_cb, split_kbps(args, "train"),
     )
     if args.delete_raw and os.path.isdir(unpack_dir):
         shutil.rmtree(unpack_dir)
@@ -1356,7 +1525,7 @@ def run_external_fi_parl_eval(source: str, cfg: dict, args, done: dict) -> list[
         if pairs:
             results += write_pairs_as_shards(
                 source, split, pairs, args.out_dir, args.workers,
-                args.min_dur, args.max_dur, 0.0, done, upload_cb,
+                args.min_dur, args.max_dur, 0.0, done, upload_cb, split_kbps(args, split),
             )
     if args.delete_raw and os.path.isdir(unpack_dir):
         shutil.rmtree(unpack_dir)
@@ -1382,7 +1551,7 @@ def run_external_local(source: str, cfg: dict, args, done: dict) -> list[dict]:
     upload_cb = make_uploader(args, cfg)
     return write_pairs_as_shards(
         source, "train", pairs, args.out_dir, args.workers,
-        args.min_dur, args.max_dur, max_h, done, upload_cb,
+        args.min_dur, args.max_dur, max_h, done, upload_cb, split_kbps(args, "train"),
     )
 
 
@@ -1403,6 +1572,8 @@ def main():
         "--target_shard_gb", type=float, default=4.0,
         help="pack converted shards into ~N GB parquet files to minimize HPC file count (0 = disable)",
     )
+    ap.add_argument("--memory_gb", type=float, default=42.0, help="memory budget for conversion workers; fewer run if files are large")
+    ap.add_argument("--opus_kbps", type=int, default=48, help="nominal VBR bitrate for train audio (0 = lossless FLAC)")
     ap.add_argument("--min_dur", type=float, default=0.5)
     ap.add_argument("--max_dur", type=float, default=30.0)
     ap.add_argument("--no_caps", action="store_true", help="ignore Tier 2 shard/hour caps (full Tier 3 scale)")
@@ -1421,12 +1592,14 @@ def main():
     os.makedirs(args.out_dir, exist_ok=True)
     done = load_done(args.out_dir)
     all_results = []
+    failed = []
 
     n_src = len(args.sources)
     for idx, s in enumerate(args.sources, 1):
         cfg = SOURCES[s]
         kind = cfg["kind"]
         print(f"\n==================== [{idx}/{n_src}] {s} ({cfg['lang']}, {kind}) ====================", flush=True)
+        n_before = len(all_results)
         try:
             if kind == "hf_parquet":
                 all_results += run_hf_parquet_source(s, cfg, args, done)
@@ -1440,6 +1613,13 @@ def main():
                 all_results += run_external_local(s, cfg, args, done)
         except Exception as e:
             print(f"[error] !! {s} failed: {type(e).__name__}: {str(e)[:400]}", flush=True)
+            failed.append(s)
+            continue
+        new = all_results[n_before:]
+        for split in sorted({x["split"] for x in new}):
+            if not any(x.get("out", 0) for x in new if x["split"] == split):
+                print(f"[error] !! {s}/{split}: every utterance was dropped", flush=True)
+                failed.append(f"{s}/{split}")
 
     # Rebuild manifest from the authoritative done_shards ledger
     manifest: dict = {}
@@ -1482,10 +1662,13 @@ def main():
         for fn in ("manifest.json", "done_shards.json"):
             p = os.path.join(args.out_dir, fn)
             if os.path.exists(p):
-                subprocess.run(["rsync", "-av", p, f"{args.rsync_dest.rstrip('/')}/"], check=True)
+                subprocess.run(["rsync", "-av", "--mkpath", p, f"{args.rsync_dest.rstrip('/')}/"], check=True)
         tdir = os.path.join(args.out_dir, "transcripts")
         if os.path.isdir(tdir):
-            subprocess.run(["rsync", "-av", tdir + "/", f"{args.rsync_dest.rstrip('/')}/transcripts/"], check=True)
+            subprocess.run(["rsync", "-av", "--mkpath", tdir + "/", f"{args.rsync_dest.rstrip('/')}/transcripts/"], check=True)
+
+    if failed:
+        sys.exit(f"[error] !! incomplete sources: {', '.join(failed)} (fix and re-run; finished shards are skipped)")
 
 
 if __name__ == "__main__":
