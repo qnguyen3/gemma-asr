@@ -33,7 +33,7 @@ echo "== 2/4 largest batch"
 python scripts/find_batch.py --units "${DATA_DIR}/units.json" --out "${RUN}/batch.txt"
 BATCH="$(cat "${RUN}/batch.txt")"
 
-CPUS="$(nproc)"
+CPUS="$(env -u OMP_NUM_THREADS nproc)"  # plain nproc reports OMP_NUM_THREADS, which common.sh sets to 2
 WORKERS="${NUM_WORKERS:-$(( CPUS > 10 ? 8 : (CPUS > 3 ? CPUS - 2 : 1) ))}"
 train() {
     python scripts/train.py --data_dir "${DATA_DIR}" --out_dir "${RUN}" --source_weights "${SOURCE_WEIGHTS}" \

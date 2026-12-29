@@ -131,6 +131,9 @@ Other settings: `OUT_DIR`, `MAX_STEPS`, `NUM_WORKERS`, `LOCAL_CACHE=0`, `EXTRA_A
 
 - **Resuming:** submit the same command again. Model, optimizer, position in the data and wandb run continue from
   `last.pt`, which is written every 30 minutes and 15 minutes before the time limit. `best.pt` has the lowest macro WER.
+- **Model on Hugging Face:** each new best is also uploaded, without the optimizer state, as `best.pt` in the private
+  model repo `PUSH_REPO` (default `qnguyen3/gemma-asr-nordic`; `PUSH_REPO=` turns it off). A new run with another
+  `OUT_DIR` overwrites it too.
 - **Stopping early:** `touch $OUT_DIR/STOP` saves and stops; `scancel` loses the work since the last save.
 - **Language balance:** `configs/source_weights.json` sets how often each source is used per pass (0 = never).
 

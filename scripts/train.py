@@ -18,6 +18,7 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 import uuid
 from collections import defaultdict
@@ -89,6 +90,8 @@ def parse_args():
     ap.add_argument("--resume", default="auto", help="checkpoint path, 'auto' (<out_dir>/last.pt if present) or 'none'")
     ap.add_argument("--deadline", type=float, default=0, help="unix time at which the job is killed (0 = none)")
     ap.add_argument("--deadline_margin", type=float, default=15, help="save and stop this many minutes before it")
+    ap.add_argument("--push_repo", default=None,
+                    help="Hugging Face model repo whose best.pt is overwritten by each new best (made private if new)")
     ap.add_argument("--wandb", default=None, help="wandb project name (optional)")
     ap.add_argument("--wandb_name", default=None, help="run name (default: name of out_dir)")
     return ap.parse_args()
@@ -162,6 +165,51 @@ def init_wandb(args, cfg):
     except Exception as e:
         print(f"[wandb] disabled: {type(e).__name__}: {e}", flush=True)
         return None
+
+
+class HubPush:
+    """Keeps <repo>/best.pt on Hugging Face equal to the best model so far, without the optimizer state.
+
+    Uploads run in the background. Trouble with the Hub is printed and never stops the training.
+    """
+
+    def __init__(self, repo_id: str, out_dir: str, resumed: bool):
+        from huggingface_hub import HfApi
+
+        self.api, self.repo_id, self.thread = HfApi(), repo_id, None
+        self.path = os.path.join(out_dir, "best_model.pt")
+        self._try("open", lambda: self.api.create_repo(repo_id, private=True, exist_ok=True))
+        if resumed and os.path.exists(self.path):  # the last upload of an earlier job may have failed
+            self._start("best model so far (job restarted)")
+
+    def _try(self, what: str, fn):
+        try:
+            fn()
+        except Exception as e:
+            print(f"[hf] could not {what} {self.repo_id}: {type(e).__name__}: {e}", flush=True)
+
+    def _start(self, message: str):
+        def upload():
+            self.api.upload_file(path_or_fileobj=self.path, path_in_repo="best.pt", repo_id=self.repo_id,
+                                 commit_message=message)
+            print(f"[hf] {self.repo_id}/best.pt is up to date: {message}", flush=True)
+
+        self.thread = threading.Thread(target=self._try, args=("push to", upload))
+        self.thread.start()
+
+    def update(self, ckpt: dict, message: str):
+        self.wait()  # never rewrite the file while it is being uploaded
+
+        def write():
+            torch.save(ckpt, self.path + ".tmp")
+            os.replace(self.path + ".tmp", self.path)
+            self._start(message)
+
+        self._try("prepare a push to", write)
+
+    def wait(self):
+        if self.thread:
+            self.thread.join()
 
 
 @torch.no_grad()
@@ -305,6 +353,7 @@ def main():
     log(f"train shards: {len(stream.files)}  eval sets: {', '.join(f'{k} ({v.hours:.1f}h)' for k, v in eval_sets.items())}")
 
     wb = init_wandb(args, cfg) if args.wandb and rank == 0 else None
+    push = HubPush(args.push_repo, args.out_dir, resumed=step > 0) if args.push_repo and rank == 0 else None
 
     def save(name, extra=None):
         """Called by all ranks at the same step; rank 0 writes."""
@@ -434,6 +483,10 @@ def main():
                 best = res["avg_wer"]
                 save("best.pt", {"eval": res})
                 log(f"  new best macro avg WER {best:.2%} -> best.pt")
+                if push:
+                    push.update({"model": model.trainable_state_dict(), "config": model.config_dict(),
+                                 "unit_gemma_ids": units.gemma_ids, "step": step, "best": best, "eval": res},
+                                f"step {step}: macro avg WER {best:.2%}")
             t_last, audio_acc, loss_acc, n_acc, t_wait = time.time(), 0.0, 0.0, 0, 0.0
 
         save_now = step % args.save_every == 0 or step == args.max_steps
@@ -455,6 +508,8 @@ def main():
     if dist.is_initialized():
         dist.barrier()
         dist.destroy_process_group()
+    if push:
+        push.wait()
     if not finished and not by_user:
         sys.stdout.flush()
         sys.exit(EXIT_CONTINUE)

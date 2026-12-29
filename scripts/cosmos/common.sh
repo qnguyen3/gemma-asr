@@ -4,6 +4,8 @@ export REPO_DIR="${REPO_DIR:-${PROJ_ROOT}/repo}"
 export ENV_DIR="${ENV_DIR:-${PROJ_ROOT}/env}"
 export DATA_DIR="${DATA_DIR:-hf://datasets/qnguyen3/nordic-en-asr-prepared}"
 export WANDB_PROJECT_NAME="${WANDB_PROJECT_NAME:-gemma-asr-nordic}"
+# The full training overwrites best.pt in this model repo with each new best; PUSH_REPO= turns that off.
+export PUSH_REPO="${PUSH_REPO-qnguyen3/gemma-asr-nordic}"
 export SOURCE_WEIGHTS="${SOURCE_WEIGHTS:-${REPO_DIR}/configs/source_weights.json}"
 
 export HF_HOME="${HF_HOME:-${PROJ_ROOT}/hf_cache}"
@@ -44,7 +46,7 @@ PY
 }
 
 wandb_args() {  # logging is skipped, not fatal, when you are not logged in
-    if [ -n "${WANDB_API_KEY:-}" ] || grep -qs api.wandb.ai "${HOME}/.netrc"; then
+    if [ -n "${WANDB_API_KEY:-}" ] || grep -qsE 'api\.wandb\.ai|api\.forge\.coreweave\.com' "${HOME}/.netrc"; then
         echo "--wandb ${WANDB_PROJECT_NAME}"
     else
         echo "[warning] not logged in to wandb (run: wandb login); metrics go to metrics.jsonl only" >&2

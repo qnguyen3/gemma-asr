@@ -14,7 +14,10 @@ ARGS=(--data_dir "${DATA_DIR}" --out_dir "${OUT_DIR}" --source_weights "${SOURCE
       --max_steps "${MAX_STEPS:-40000}" --warmup_steps 2000 --eval_every 2000 --save_every 1000 --save_minutes 30
       --num_workers "${NUM_WORKERS}" $(wandb_args) ${EXTRA_ARGS:-})
 # Optional: keep streamed data on the node's own disk, so later passes in the same job are read locally.
-if [ "${LOCAL_CACHE:-1}" = 1 ] && [ -n "${NODE_TMP:-}" ]; then ARGS+=(--cache_dir "${NODE_TMP}/shards"); fi
+# (Not NODE_TMP: a job can inherit the login node's relative value "snic_tmp", which would fill the home folder.)
+if [ "${LOCAL_CACHE:-1}" = 1 ] && [[ "${SNIC_TMP:-}" = /* ]]; then ARGS+=(--cache_dir "${SNIC_TMP}/shards"); fi
+
+if [ -n "${PUSH_REPO}" ]; then ARGS+=(--push_repo "${PUSH_REPO}"); fi
 
 echo "[train] ${SLURM_NTASKS:-1} GPU(s), out_dir ${OUT_DIR}, ends $(date -d "@${END}")"
 rc=0
